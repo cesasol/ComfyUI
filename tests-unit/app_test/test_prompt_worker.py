@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import Mock
 
 import pytest
@@ -76,6 +77,9 @@ class AssetManager:
         if self.resume_error is not None:
             raise self.resume_error
 
+    def queue_output_scan(self) -> None:
+        pass
+
 
 class Run:
     history_result = {}
@@ -101,6 +105,94 @@ class Executor:
 class ExecuteFailureExecutor(Executor):
     async def execute_async(self, *args, **kwargs) -> Run:
         raise RuntimeError("forced execute failure")
+
+
+class RecordingExecutor(Executor):
+    instances: list["RecordingExecutor"] = []
+
+    def __init__(self, *args, **kwargs) -> None:
+        self.resets = 0
+        RecordingExecutor.instances.append(self)
+
+    def reset(self) -> None:
+        self.resets += 1
+
+
+class IdleQueue:
+    def __init__(self, empty_gets: int) -> None:
+        self.empty_gets = empty_gets
+        self.get_calls = 0
+
+    def get(self, timeout=None):
+        self.get_calls += 1
+        if self.get_calls > self.empty_gets:
+            raise LoopEscape("prompt worker requested another item")
+        return None
+
+    def get_flags(self):
+        return {}
+
+    def get_tasks_remaining(self) -> int:
+        return 0
+
+
+class Clock:
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+
+def _advancing_wait_for(waits: list[float], clock: Clock):
+    async def raise_timeout():
+        raise asyncio.TimeoutError
+
+    def wait_for(awaitable, timeout):
+        close = getattr(awaitable, "close", None)
+        if close is not None:
+            close()
+        waits.append(timeout)
+        clock.now += timeout
+        return raise_timeout()
+
+    return wait_for
+
+
+def _patch_idle_worker(monkeypatch, idle_timeout: float, empty_gets: int):
+    monkeypatch.setattr(main.args, "idle_unload_timeout", idle_timeout)
+    events: list[str] = []
+    monkeypatch.setattr(main.comfy.model_management, "unload_all_models", lambda: events.append("unload"))
+    monkeypatch.setattr(main.comfy.model_management, "soft_empty_cache", lambda: events.append("soft_empty_cache"))
+    monkeypatch.setattr(main.gc, "collect", lambda: events.append("gc"))
+    monkeypatch.setattr(main.hook_breaker_ac10a0, "restore_functions", lambda: None)
+    RecordingExecutor.instances.clear()
+    monkeypatch.setattr(main.execution, "PromptExecutor", RecordingExecutor)
+    clock = Clock(100.0)
+    waits: list[float] = []
+    monkeypatch.setattr(main.time, "perf_counter", lambda: clock.now)
+    monkeypatch.setattr(main.asyncio, "wait_for", _advancing_wait_for(waits, clock))
+    return IdleQueue(empty_gets), events, waits
+
+
+def test_prompt_worker_unloads_models_after_idle_timeout(monkeypatch) -> None:
+    queue, events, waits = _patch_idle_worker(monkeypatch, idle_timeout=10.0, empty_gets=4)
+
+    with pytest.raises(LoopEscape, match="prompt worker requested another item"):
+        main.prompt_worker(queue, Server(), AssetManager())
+
+    assert queue.get_calls == 5
+    assert events == ["unload", "gc", "soft_empty_cache"]
+    assert RecordingExecutor.instances[0].resets == 1
+    assert waits == [10.0, 1000.0, 1000.0, 1000.0]
+
+
+def test_prompt_worker_idle_unload_disabled_by_default(monkeypatch) -> None:
+    queue, events, waits = _patch_idle_worker(monkeypatch, idle_timeout=0.0, empty_gets=2)
+
+    with pytest.raises(LoopEscape, match="prompt worker requested another item"):
+        main.prompt_worker(queue, Server(), AssetManager())
+
+    assert events == []
+    assert RecordingExecutor.instances[0].resets == 0
+    assert waits == [1000.0, 1000.0]
 
 
 def test_prompt_worker_resumes_background_scan_when_execute_raises(monkeypatch) -> None:

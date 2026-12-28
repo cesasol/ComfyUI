@@ -371,6 +371,9 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
     need_gc = False
     gc_collect_interval = 10.0
     background_scan_paused = False
+    idle_unload_timeout = args.idle_unload_timeout
+    idle_since = None
+    idle_cleaned = False
     running = set()
     changed = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -430,6 +433,8 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
                 queue_item = q.get(timeout=0)
             if queue_item is not None:
                 item, item_id = queue_item
+                idle_since = None
+                idle_cleaned = False
                 asset_manager.pause_background_scan()
                 background_scan_paused = True
                 task = asyncio.create_task(run_prompt(item, item_id))
@@ -458,6 +463,21 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
                 need_gc = True
                 last_gc_collect = 0
 
+            idle_deadline = None
+            if idle_unload_timeout > 0 and not idle_cleaned:
+                current_time = time.perf_counter()
+                if idle_since is None:
+                    idle_since = current_time
+                idle_deadline = idle_since + idle_unload_timeout
+                if current_time >= idle_deadline:
+                    logging.info(f"Idle for {idle_unload_timeout:g}s, unloading models.")
+                    comfy.model_management.unload_all_models()
+                    e.reset()
+                    need_gc = True
+                    last_gc_collect = 0
+                    idle_cleaned = True
+                    idle_deadline = None
+
             if need_gc:
                 current_time = time.perf_counter()
                 if (current_time - last_gc_collect) > gc_collect_interval:
@@ -474,6 +494,8 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
             timeout = 1000.0
             if need_gc:
                 timeout = max(gc_collect_interval - (current_time - last_gc_collect), 0.0)
+            if idle_deadline is not None:
+                timeout = min(timeout, max(idle_deadline - time.perf_counter(), 0.0))
             try:
                 await asyncio.wait_for(changed.wait(), timeout)
             except asyncio.TimeoutError:
